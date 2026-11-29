@@ -887,25 +887,68 @@ class Qdrant(VectorDb):
             return scope
         return models.Filter(must=[base, scope])
 
+    # Above this many dot-separated segments, only the fully nested and fully flat
+    # readings of a dotted metadata key are tried, to bound the number of alternatives.
+    _MAX_DOTTED_KEY_SEGMENTS = 6
+
+    @classmethod
+    def _metadata_key_paths(cls, dotted_key: str) -> List[str]:
+        """Qdrant payload paths under ``meta_data`` that a dotted metadata key can refer to.
+
+        ``"x.y"`` may name a nested field (``{"x": {"y": ...}}``) or a single
+        metadata key that contains a dot (``{"x.y": ...}``), or any mix of the two for
+        longer keys. Qdrant reads a dot as nesting unless the key segment is double-quoted.
+        """
+        segments = dotted_key.split(".")
+        if len(segments) > cls._MAX_DOTTED_KEY_SEGMENTS:
+            groupings = [[[s] for s in segments], [segments]]
+        else:
+            groupings = [[]]
+            for segment in segments:
+                next_groupings = []
+                for grouping in groupings:
+                    # Start a new path segment, or join this one to the previous with a literal dot
+                    next_groupings.append(grouping + [[segment]])
+                    if grouping:
+                        next_groupings.append(grouping[:-1] + [grouping[-1] + [segment]])
+                groupings = next_groupings
+
+        paths = []
+        for grouping in groupings:
+            parts = [".".join(group) if len(group) == 1 else '"{}"'.format(".".join(group)) for group in grouping]
+            paths.append("meta_data." + ".".join(parts))
+        return paths
+
+    def _filter_condition(self, key: str, value: Any) -> Union[models.FieldCondition, models.Filter]:
+        if key.startswith("meta_data."):
+            paths = self._metadata_key_paths(key[len("meta_data.") :])
+        elif "." in key:
+            # A dotted key is a metadata key (flat or nested); the raw top-level payload
+            # path is kept as an alternative so existing filters keep matching.
+            paths = [key] + self._metadata_key_paths(key)
+        else:
+            paths = [f"meta_data.{key}"]
+
+        conditions = [models.FieldCondition(key=path, match=models.MatchValue(value=value)) for path in paths]
+        if len(conditions) == 1:
+            return conditions[0]
+        return models.Filter(should=conditions)  # type: ignore
+
+    def _flatten_filter_items(self, key: str, value: Any) -> List[Any]:
+        """Turn nested-dict filter values into (dotted key, value) pairs."""
+        if isinstance(value, dict):
+            items = []
+            for sub_key, sub_value in value.items():
+                items.extend(self._flatten_filter_items(f"{key}.{sub_key}", sub_value))
+            return items
+        return [(key, value)]
+
     def _format_filters(self, filters: Optional[Dict[str, Any]]) -> Optional[models.Filter]:
         if filters:
             filter_conditions = []
             for key, value in filters.items():
-                # If key contains a dot already, assume it's in the correct format
-                # Otherwise, assume it's a metadata field and add the prefix
-                if "." not in key and not key.startswith("meta_data."):
-                    # This is a simple field name, assume it's metadata
-                    key = f"meta_data.{key}"
-
-                if isinstance(value, dict):
-                    # Handle nested dictionaries
-                    for sub_key, sub_value in value.items():
-                        filter_conditions.append(
-                            models.FieldCondition(key=f"{key}.{sub_key}", match=models.MatchValue(value=sub_value))
-                        )
-                else:
-                    # Handle direct key-value pairs
-                    filter_conditions.append(models.FieldCondition(key=key, match=models.MatchValue(value=value)))
+                for flat_key, flat_value in self._flatten_filter_items(key, value):
+                    filter_conditions.append(self._filter_condition(flat_key, flat_value))
 
             if filter_conditions:
                 return models.Filter(must=filter_conditions)  # type: ignore
